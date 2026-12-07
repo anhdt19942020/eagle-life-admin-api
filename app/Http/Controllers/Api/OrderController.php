@@ -7,9 +7,13 @@ use App\Models\Order;
 use App\Models\User;
 use App\Services\Orders\OrderIndexTimingTracker;
 use App\Traits\ApiResponse;
+use Carbon\Exceptions\InvalidFormatException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 
 class OrderController extends Controller
@@ -35,20 +39,22 @@ class OrderController extends Controller
                 );
             }
 
-            [$query, $with] = $prepared;
+            [$query, $with, $isTrashedOnly] = $prepared;
 
-            $sellerStats = $this->sellerStatsFor($query, $tracker);
+            $sellerRows = $this->aggregateSellerRows($query, $tracker);
+            $sellerStats = $this->formatSellerStats($sellerRows, $tracker);
 
             if ($request->filled('seller_id')) {
-                $query->where('seller_id', $request->seller_id);
+                $query->where('orders.seller_id', $request->seller_id);
             }
 
-            $summary = $this->summaryStatsFor($query, $tracker);
+            $totals = $this->resolveSummaryTotals($query, $sellerRows, $request, $tracker);
+            $summary = $this->summaryStatsFor($query, $totals, $tracker);
 
             $orders = $this->measurePhase(
                 $tracker,
                 'q6_q7_paginate_eager',
-                fn () => $query->with($with)->latest('ebay_created_at')->paginate($request->per_page ?? 25),
+                fn () => $this->paginateOrders($query, $with, $request, $totals['total_orders'], $isTrashedOnly),
             );
 
             $tracker?->recordPagination(
@@ -89,7 +95,7 @@ class OrderController extends Controller
         $this->applyOrderFilters($query, $request);
 
         if ($request->filled('seller_id')) {
-            $query->where('seller_id', $request->seller_id);
+            $query->where('orders.seller_id', $request->seller_id);
         }
 
         $rows = $query
@@ -233,7 +239,7 @@ class OrderController extends Controller
     /**
      * Build the base index query + eager loads, returning null when a non-admin requests trashed orders.
      *
-     * @return array{0: Builder<Order>, 1: list<string>}|null
+     * @return array{0: Builder<Order>, 1: list<string>, 2: bool}|null
      */
     private function prepareIndexQuery(Request $request): ?array
     {
@@ -246,8 +252,9 @@ class OrderController extends Controller
             'lineItems:id,order_id,title',
             'printifyOrder:id,order_id,status,intent_state,has_conflict,last_error,synced_at',
         ];
+        $isTrashedOnly = $request->query('trashed') === 'only';
 
-        if ($request->query('trashed') === 'only') {
+        if ($isTrashedOnly) {
             if (! $user->hasRole('admin')) {
                 return null;
             }
@@ -257,7 +264,7 @@ class OrderController extends Controller
 
         $this->applyOrderFilters($query, $request);
 
-        return [$query, $with];
+        return [$query, $with, $isTrashedOnly];
     }
 
     /**
@@ -269,31 +276,29 @@ class OrderController extends Controller
     {
         if ($request->filled('search')) {
             $search = $request->search;
-            $query->where(function ($q) use ($search) {
-                $q->where('ebay_order_id', 'like', "%{$search}%")
-                  ->orWhere('printify_order_id', 'like', "%{$search}%");
+            $query->where(function (Builder $q) use ($search) {
+                $q->where('orders.ebay_order_id', 'like', "%{$search}%")
+                    ->orWhere('orders.printify_order_id', 'like', "%{$search}%");
             });
         }
 
         if ($request->filled('buyer_id')) {
-            $query->where('buyer_id', $request->buyer_id);
+            $query->where('orders.buyer_id', $request->buyer_id);
         }
 
-        if ($request->filled('from_date')) {
-            $query->whereDate('ebay_created_at', '>=', $request->from_date);
-        }
+        $this->applyDateRangeFilter(
+            $query,
+            'orders.ebay_created_at',
+            $request->filled('from_date') ? $request->input('from_date') : null,
+            $request->filled('to_date') ? $request->input('to_date') : null,
+        );
 
-        if ($request->filled('to_date')) {
-            $query->whereDate('ebay_created_at', '<=', $request->to_date);
-        }
-
-        if ($request->filled('printify_from_date')) {
-            $query->whereDate('printify_created_at', '>=', $request->printify_from_date);
-        }
-
-        if ($request->filled('printify_to_date')) {
-            $query->whereDate('printify_created_at', '<=', $request->printify_to_date);
-        }
+        $this->applyDateRangeFilter(
+            $query,
+            'orders.printify_created_at',
+            $request->filled('printify_from_date') ? $request->input('printify_from_date') : null,
+            $request->filled('printify_to_date') ? $request->input('printify_to_date') : null,
+        );
 
         if ($request->has('no_printify') && $request->no_printify) {
             $query->whereNull('orders.printify_order_id');
@@ -301,33 +306,104 @@ class OrderController extends Controller
     }
 
     /**
-     * Order counts + eBay totals per seller within the current visibility + filters (excluding seller_id).
+     * Apply half-open SARGable date bounds in app timezone, preserving calendar-day boundaries.
      *
      * @param  Builder<Order>  $query
-     * @return list<array{seller_id: int|null, orders_count: int, total_ebay_amount: string, seller: array{id: int, name: string, employee_code: string|null}|null}>
      */
-    private function sellerStatsFor(Builder $query, ?OrderIndexTimingTracker $tracker = null): array
+    private function applyDateRangeFilter(Builder $query, string $column, mixed $fromDate, mixed $toDate): void
     {
-        $counts = $this->measurePhase($tracker, 'q1_seller_stats_agg', fn () => (clone $query)
+        $timezone = config('app.timezone');
+
+        if ($fromDate !== null) {
+            $this->applyDateBoundary($query, $column, '>=', $fromDate, false, $timezone);
+        }
+
+        if ($toDate !== null) {
+            $this->applyDateBoundary($query, $column, '<', $toDate, true, $timezone);
+        }
+    }
+
+    /**
+     * @param  Builder<Order>  $query
+     */
+    private function applyDateBoundary(
+        Builder $query,
+        string $column,
+        string $operator,
+        mixed $rawDate,
+        bool $exclusiveNextDay,
+        string $timezone,
+    ): void {
+        if (! is_scalar($rawDate)) {
+            $query->whereDate($column, $exclusiveNextDay ? '<=' : '>=', $rawDate);
+
+            return;
+        }
+
+        try {
+            $boundary = Carbon::parse((string) $rawDate, $timezone)->startOfDay();
+            if ($exclusiveNextDay) {
+                $boundary = $boundary->addDay()->startOfDay();
+            }
+
+            $query->where($column, $operator, $boundary->toDateTimeString());
+        } catch (InvalidFormatException) {
+            // Preserve legacy behavior for unparseable date strings instead of raising a parser exception.
+            $query->whereDate($column, $exclusiveNextDay ? '<=' : '>=', $rawDate);
+        }
+    }
+
+    /**
+     * Single-pass per-seller aggregates used by both seller_stats and summary totals.
+     *
+     * @param  Builder<Order>  $query
+     * @return Collection<int, object>
+     */
+    private function aggregateSellerRows(Builder $query, ?OrderIndexTimingTracker $tracker = null): Collection
+    {
+        return $this->measurePhase($tracker, 'q1_seller_stats_agg', fn () => (clone $query)
             ->reorder()
             ->leftJoin('order_line_items', 'order_line_items.order_id', '=', 'orders.id')
             ->selectRaw(
                 'orders.seller_id as seller_id, '.
                 'COUNT(DISTINCT orders.id) as orders_count, '.
-                'COALESCE(SUM(order_line_items.total_amount), 0) as total_ebay_amount'
+                'COUNT(order_line_items.id) as line_items_count, '.
+                'COALESCE(SUM(order_line_items.quantity), 0) as total_quantity, '.
+                'COALESCE(SUM(order_line_items.total_amount), 0) as total_ebay_amount, '.
+                'COALESCE(SUM(order_line_items.shipping_amount), 0) as total_shipping_amount'
             )
             ->groupBy('orders.seller_id')
             ->orderByDesc('orders_count')
             ->get()
         );
+    }
 
-        return $this->measurePhase($tracker, 'q2_seller_stats_users', function () use ($counts) {
-            $sellers = User::query()
-                ->whereIn('id', $counts->pluck('seller_id')->filter())
-                ->get(['id', 'name', 'employee_code'])
-                ->keyBy('id');
+    /**
+     * Hydrate seller metadata for the aggregated seller_stats rows.
+     *
+     * @param  Collection<int, object>  $sellerRows
+     * @return list<array{seller_id: int|null, orders_count: int, total_ebay_amount: string, seller: array{id: int, name: string, employee_code: string|null}|null}>
+     */
+    private function formatSellerStats(Collection $sellerRows, ?OrderIndexTimingTracker $tracker = null): array
+    {
+        return $this->measurePhase($tracker, 'q2_seller_stats_users', function () use ($sellerRows) {
+            if ($sellerRows->isEmpty()) {
+                return [];
+            }
 
-            return $counts->map(function ($row) use ($sellers) {
+            $sellerIds = $sellerRows
+                ->pluck('seller_id')
+                ->filter(static fn (mixed $id): bool => $id !== null)
+                ->values();
+
+            $sellers = $sellerIds->isEmpty()
+                ? collect()
+                : User::query()
+                    ->whereIn('id', $sellerIds)
+                    ->get(['id', 'name', 'employee_code'])
+                    ->keyBy('id');
+
+            return $sellerRows->map(function (object $row) use ($sellers) {
                 $seller = $row->seller_id !== null ? $sellers->get($row->seller_id) : null;
 
                 return [
@@ -345,50 +421,236 @@ class OrderController extends Controller
     }
 
     /**
-     * Aggregate totals (orders, line items, eBay amounts) for the current
-     * visibility + filters, including seller_id.
+     * Derive summary totals from the pre-aggregated seller rows, falling back to SQL only
+     * when seller_id is non-canonical so semantics match SQL filtering in all edge cases.
      *
-     * @param  Builder<Order>  $query
+     * @param  Builder<Order>  $filteredQuery
+     * @param  Collection<int, object>  $sellerRows
+     * @return array{total_orders: int, total_line_items: int, total_quantity: int, total_ebay_amount: string, total_shipping_amount: string}
      */
-    private function summaryStatsFor(Builder $query, ?OrderIndexTimingTracker $tracker = null): array
+    private function resolveSummaryTotals(
+        Builder $filteredQuery,
+        Collection $sellerRows,
+        Request $request,
+        ?OrderIndexTimingTracker $tracker = null,
+    ): array {
+        return $this->measurePhase($tracker, 'q3_summary_totals', function () use ($filteredQuery, $sellerRows, $request) {
+            if ($request->filled('seller_id')) {
+                $rawSellerId = $request->input('seller_id');
+                if (! is_scalar($rawSellerId) || ! ctype_digit((string) $rawSellerId) || (string) (int) $rawSellerId !== (string) $rawSellerId) {
+                    $totals = (clone $filteredQuery)
+                        ->reorder()
+                        ->leftJoin('order_line_items', 'order_line_items.order_id', '=', 'orders.id')
+                        ->selectRaw(
+                            'COUNT(DISTINCT orders.id) as total_orders, '.
+                            'COUNT(order_line_items.id) as total_line_items, '.
+                            'COALESCE(SUM(order_line_items.quantity), 0) as total_quantity, '.
+                            'COALESCE(SUM(order_line_items.total_amount), 0) as total_ebay_amount, '.
+                            'COALESCE(SUM(order_line_items.shipping_amount), 0) as total_shipping_amount'
+                        )
+                        ->first();
+
+                    return $this->formatSummaryTotals($totals);
+                }
+
+                $targetSellerId = (int) $rawSellerId;
+                $matched = $sellerRows->first(
+                    static fn (object $row): bool => $row->seller_id !== null && (int) $row->seller_id === $targetSellerId,
+                );
+
+                return $this->formatSummaryTotals($matched);
+            }
+
+            $totalOrders = 0;
+            $totalLineItems = 0;
+            $totalQuantity = 0;
+            $totalEbayAmount = 0.0;
+            $totalShippingAmount = 0.0;
+
+            foreach ($sellerRows as $row) {
+                $totalOrders += (int) $row->orders_count;
+                $totalLineItems += (int) $row->line_items_count;
+                $totalQuantity += (int) $row->total_quantity;
+                $totalEbayAmount += (float) $row->total_ebay_amount;
+                $totalShippingAmount += (float) $row->total_shipping_amount;
+            }
+
+            return [
+                'total_orders' => $totalOrders,
+                'total_line_items' => $totalLineItems,
+                'total_quantity' => $totalQuantity,
+                'total_ebay_amount' => number_format($totalEbayAmount, 2, '.', ''),
+                'total_shipping_amount' => number_format($totalShippingAmount, 2, '.', ''),
+            ];
+        });
+    }
+
+    /**
+     * @return array{total_orders: int, total_line_items: int, total_quantity: int, total_ebay_amount: string, total_shipping_amount: string}
+     */
+    private function formatSummaryTotals(?object $row): array
     {
-        $totals = $this->measurePhase($tracker, 'q3_summary_totals', fn () => (clone $query)
-            ->reorder()
-            ->leftJoin('order_line_items', 'order_line_items.order_id', '=', 'orders.id')
-            ->selectRaw(
-                'COUNT(DISTINCT orders.id) as total_orders, '.
-                'COUNT(order_line_items.id) as total_line_items, '.
-                'COALESCE(SUM(order_line_items.quantity), 0) as total_quantity, '.
-                'COALESCE(SUM(order_line_items.total_amount), 0) as total_ebay_amount, '.
-                'COALESCE(SUM(order_line_items.shipping_amount), 0) as total_shipping_amount'
-            )
-            ->first()
-        );
+        if ($row === null) {
+            return [
+                'total_orders' => 0,
+                'total_line_items' => 0,
+                'total_quantity' => 0,
+                'total_ebay_amount' => '0.00',
+                'total_shipping_amount' => '0.00',
+            ];
+        }
 
-        $ordersToday = $this->measurePhase(
-            $tracker,
-            'q4_summary_orders_today',
-            fn () => (clone $query)->reorder()->whereDate('orders.ebay_created_at', today())->count(),
-        );
-
-        $printifyStatusCounts = $this->measurePhase($tracker, 'q5_summary_printify_status', fn () => (clone $query)
-            ->reorder()
-            ->join('printify_orders', 'printify_orders.order_id', '=', 'orders.id')
-            ->whereNotNull('printify_orders.status')
-            ->selectRaw('printify_orders.status, COUNT(DISTINCT orders.id) as count')
-            ->groupBy('printify_orders.status')
-            ->pluck('count', 'status')
-            ->toArray()
-        );
+        $ordersCount = $row->orders_count ?? $row->total_orders ?? 0;
+        $lineItemsCount = $row->line_items_count ?? $row->total_line_items ?? 0;
 
         return [
-            'total_orders' => (int) $totals->total_orders,
-            'total_line_items' => (int) $totals->total_line_items,
-            'total_quantity' => (int) $totals->total_quantity,
-            'total_ebay_amount' => number_format((float) $totals->total_ebay_amount, 2, '.', ''),
-            'total_shipping_amount' => number_format((float) $totals->total_shipping_amount, 2, '.', ''),
+            'total_orders' => (int) $ordersCount,
+            'total_line_items' => (int) $lineItemsCount,
+            'total_quantity' => (int) $row->total_quantity,
+            'total_ebay_amount' => number_format((float) $row->total_ebay_amount, 2, '.', ''),
+            'total_shipping_amount' => number_format((float) $row->total_shipping_amount, 2, '.', ''),
+        ];
+    }
+
+    /**
+     * Aggregate summary counters (totals, orders_today, printify_status_counts)
+     * for the current visibility + filters, including seller_id.
+     *
+     * @param  Builder<Order>  $query
+     * @param  array{total_orders: int, total_line_items: int, total_quantity: int, total_ebay_amount: string, total_shipping_amount: string}  $totals
+     */
+    private function summaryStatsFor(
+        Builder $query,
+        array $totals,
+        ?OrderIndexTimingTracker $tracker = null,
+    ): array {
+        $hasOrders = $totals['total_orders'] > 0;
+
+        $ordersToday = $this->measurePhase($tracker, 'q4_summary_orders_today', function () use ($query, $hasOrders) {
+            if (! $hasOrders) {
+                return 0;
+            }
+
+            $todayStart = Carbon::today(config('app.timezone'))->startOfDay();
+            $tomorrowStart = $todayStart->copy()->addDay()->startOfDay();
+
+            return (clone $query)
+                ->reorder()
+                ->where('orders.ebay_created_at', '>=', $todayStart->toDateTimeString())
+                ->where('orders.ebay_created_at', '<', $tomorrowStart->toDateTimeString())
+                ->count();
+        });
+
+        $printifyStatusCounts = $this->measurePhase($tracker, 'q5_summary_printify_status', function () use ($query, $hasOrders) {
+            if (! $hasOrders) {
+                return [];
+            }
+
+            return (clone $query)
+                ->reorder()
+                ->join('printify_orders', 'printify_orders.order_id', '=', 'orders.id')
+                ->whereNotNull('printify_orders.order_id')
+                ->whereNotNull('printify_orders.status')
+                ->selectRaw('printify_orders.status, COUNT(DISTINCT orders.id) as count')
+                ->groupBy('printify_orders.status')
+                ->pluck('count', 'status')
+                ->toArray();
+        });
+
+        return [
+            'total_orders' => $totals['total_orders'],
+            'total_line_items' => $totals['total_line_items'],
+            'total_quantity' => $totals['total_quantity'],
+            'total_ebay_amount' => $totals['total_ebay_amount'],
+            'total_shipping_amount' => $totals['total_shipping_amount'],
             'orders_today' => $ordersToday,
             'printify_status_counts' => (object) $printifyStatusCounts,
         ];
+    }
+
+    /**
+     * Deferred-join pagination: select only page IDs using the covering order index,
+     * hydrate full models + relations by primary key, and reuse known total_orders.
+     *
+     * @param  Builder<Order>  $query
+     * @param  list<string>  $with
+     */
+    private function paginateOrders(
+        Builder $query,
+        array $with,
+        Request $request,
+        int $totalOrders,
+        bool $isTrashedOnly,
+    ): LengthAwarePaginator {
+        $page = Paginator::resolveCurrentPage('page');
+        $perPage = $this->resolvePerPage($request);
+        $offset = ($page - 1) * $perPage;
+
+        if ($totalOrders === 0 || $offset >= $totalOrders) {
+            $items = collect();
+        } else {
+            $pageIds = (clone $query)
+                ->reorder()
+                ->orderByDesc('orders.ebay_created_at')
+                ->orderByDesc('orders.id')
+                ->offset($offset)
+                ->limit($perPage)
+                ->pluck('orders.id');
+
+            $items = $this->hydrateOrdersByIds($pageIds, $with, $isTrashedOnly);
+        }
+
+        return new LengthAwarePaginator(
+            items: $items,
+            total: $totalOrders,
+            perPage: $perPage,
+            currentPage: $page,
+            options: [
+                'path' => Paginator::resolveCurrentPath(),
+                'pageName' => 'page',
+            ],
+        );
+    }
+
+    /**
+     * @param  Collection<int, int|string>  $pageIds
+     * @param  list<string>  $with
+     * @return Collection<int, Order>
+     */
+    private function hydrateOrdersByIds(Collection $pageIds, array $with, bool $isTrashedOnly): Collection
+    {
+        if ($pageIds->isEmpty()) {
+            return collect();
+        }
+
+        $baseQuery = $isTrashedOnly ? Order::onlyTrashed() : Order::query();
+
+        $ordersById = $baseQuery
+            ->with($with)
+            ->whereIn('orders.id', $pageIds)
+            ->get()
+            ->keyBy('id');
+
+        return $pageIds
+            ->map(static fn (mixed $id): ?Order => $ordersById->get($id))
+            ->filter()
+            ->values();
+    }
+
+    private function resolvePerPage(Request $request): int
+    {
+        $rawPerPage = $request->input('per_page');
+        if ($rawPerPage === null) {
+            return 25;
+        }
+
+        if (is_scalar($rawPerPage) && is_numeric((string) $rawPerPage)) {
+            $parsed = (int) $rawPerPage;
+            if ($parsed > 0) {
+                return $parsed;
+            }
+        }
+
+        return (new Order())->getPerPage();
     }
 }

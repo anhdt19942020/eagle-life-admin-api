@@ -444,15 +444,15 @@ class OrdersDiagnosticTimingTest extends TestCase
         $this->assertUuidV4($customHeaderId);
         $this->assertNotSame('client-spoofed-id', $customHeaderId);
 
-        // Pre-existing unqualified printify_order_id in OrderController::applyOrderFilters fails with 500 when
-        // summaryStatsFor joins printify_orders; keep query semantics untouched and prove ?search= never leaks.
+        // Qualified orders.printify_order_id keeps ?search= returning 200 cleanly when Q5 joins printify_orders;
+        // prove ?search= returns 200 and never leaks search terms or SQL in diagnostic logs.
         $searchResponse = $this->withHeaders([
             'Authorization' => 'Bearer '.$plainTextToken,
             'Cookie' => 'session_secret=super-secret-cookie',
             'X-Request-Id' => 'client-spoofed-search',
         ])->getJson('/api/orders?search=pii-secret-term');
 
-        $searchResponse->assertStatus(500);
+        $searchResponse->assertOk();
         $searchHeaderId = $searchResponse->headers->get('X-Request-Id');
         $this->assertUuidV4($searchHeaderId);
         $this->assertNotSame('client-spoofed-search', $searchHeaderId);
@@ -503,7 +503,7 @@ class OrdersDiagnosticTimingTest extends TestCase
         $this->assertSame($searchHeaderId, $searchContext['request_id']);
         $this->assertNotSame('client-spoofed-search', $searchContext['request_id']);
         $this->assertSame('/api/orders', $searchContext['route']);
-        $this->assertSame(500, $searchContext['status']);
+        $this->assertSame(200, $searchContext['status']);
         $this->assertSame('other', $searchContext['role_bucket']);
         $this->assertTrue($searchContext['has_search']);
         $this->assertFalse($searchContext['has_seller_filter']);

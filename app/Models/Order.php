@@ -46,21 +46,32 @@ class Order extends Model
             return $query;
         }
 
+        $sellerColumn = $query->qualifyColumn('seller_id');
+
         if ($user->hasRole('group_leader')) {
             if ($user->sales_group_id === null) {
-                return $query->where('seller_id', $user->id);
+                return $query->where($sellerColumn, $user->id);
             }
 
-            return $query->where(function (Builder $q) use ($user) {
-                $q->where('seller_id', $user->id)
-                    ->orWhereHas('seller', function (Builder $s) use ($user) {
-                        $s->where('sales_group_id', $user->sales_group_id);
-                    });
-            });
+            $allowedSellerIds = User::query()
+                ->where('sales_group_id', $user->sales_group_id)
+                ->pluck('id')
+                ->push($user->id)
+                ->map(static fn (mixed $id): int => (int) $id)
+                ->unique()
+                ->sort()
+                ->values()
+                ->all();
+
+            if (count($allowedSellerIds) === 1) {
+                return $query->where($sellerColumn, $allowedSellerIds[0]);
+            }
+
+            return $query->whereIn($sellerColumn, $allowedSellerIds);
         }
 
         if ($user->hasRole('seller')) {
-            return $query->where('seller_id', $user->id);
+            return $query->where($sellerColumn, $user->id);
         }
 
         return $query->whereRaw('0 = 1');
