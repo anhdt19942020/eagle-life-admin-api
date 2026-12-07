@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\User;
+use App\Services\Orders\OrderIndexTimingTracker;
 use App\Traits\ApiResponse;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -17,40 +18,59 @@ class OrderController extends Controller
 
     public function index(Request $request)
     {
-        $user = $request->user();
-        $query = Order::query()->visibleTo($user);
-        $with = [
-            'buyer:id,name,employee_code',
-            'seller:id,name,employee_code',
-            'seller.printifyShops:id,title,printify_shop_id,is_open',
-            'lineItems:id,order_id,title',
-            'printifyOrder:id,order_id,status,intent_state,has_conflict,last_error,synced_at',
-        ];
+        $tracker = $this->resolveTimingTracker($request);
 
-        if ($request->query('trashed') === 'only') {
-            if (! $user->hasRole('admin')) {
-                return $this->error('Chỉ admin được xem đơn đã xoá.', 403);
+        return $this->measurePhase($tracker, 'controller_total', function () use ($request, $tracker) {
+            $prepared = $this->measurePhase(
+                $tracker,
+                'filter_setup',
+                fn () => $this->prepareIndexQuery($request),
+            );
+
+            if ($prepared === null) {
+                return $this->measurePhase(
+                    $tracker,
+                    'response_json_build',
+                    fn () => $this->error('Chỉ admin được xem đơn đã xoá.', 403),
+                );
             }
-            $query->onlyTrashed();
-            $with[] = 'deletedBy:id,name,employee_code';
-        }
 
-        $this->applyOrderFilters($query, $request);
+            [$query, $with] = $prepared;
 
-        $sellerStats = $this->sellerStatsFor($query);
+            $sellerStats = $this->sellerStatsFor($query, $tracker);
 
-        if ($request->filled('seller_id')) {
-            $query->where('seller_id', $request->seller_id);
-        }
+            if ($request->filled('seller_id')) {
+                $query->where('seller_id', $request->seller_id);
+            }
 
-        $summary = $this->summaryStatsFor($query);
+            $summary = $this->summaryStatsFor($query, $tracker);
 
-        $orders = $query->with($with)->latest('ebay_created_at')->paginate($request->per_page ?? 25);
-        $payload = $orders->toArray();
-        $payload['seller_stats'] = $sellerStats;
-        $payload['summary'] = $summary;
+            $orders = $this->measurePhase(
+                $tracker,
+                'q6_q7_paginate_eager',
+                fn () => $query->with($with)->latest('ebay_created_at')->paginate($request->per_page ?? 25),
+            );
 
-        return $this->success($payload, 'Lấy danh sách đơn hàng thành công');
+            $tracker?->recordPagination(
+                $orders->currentPage(),
+                $orders->perPage(),
+                $orders->count(),
+            );
+
+            $payload = $this->measurePhase($tracker, 'payload_to_array', function () use ($orders, $sellerStats, $summary) {
+                $data = $orders->toArray();
+                $data['seller_stats'] = $sellerStats;
+                $data['summary'] = $summary;
+
+                return $data;
+            });
+
+            return $this->measurePhase(
+                $tracker,
+                'response_json_build',
+                fn () => $this->success($payload, 'Lấy danh sách đơn hàng thành công'),
+            );
+        });
     }
 
     /**
@@ -186,6 +206,60 @@ class OrderController extends Controller
         );
     }
 
+    private function resolveTimingTracker(Request $request): ?OrderIndexTimingTracker
+    {
+        $tracker = $request->attributes->get(OrderIndexTimingTracker::REQUEST_ATTRIBUTE);
+
+        return $tracker instanceof OrderIndexTimingTracker ? $tracker : null;
+    }
+
+    /**
+     * Execute a controller phase directly when diagnostics are disabled, or time it via hrtime(true).
+     *
+     * @template TReturn
+     *
+     * @param  callable(): TReturn  $operation
+     * @return TReturn
+     */
+    private function measurePhase(?OrderIndexTimingTracker $tracker, string $phase, callable $operation): mixed
+    {
+        if ($tracker === null) {
+            return $operation();
+        }
+
+        return $tracker->measure($phase, $operation);
+    }
+
+    /**
+     * Build the base index query + eager loads, returning null when a non-admin requests trashed orders.
+     *
+     * @return array{0: Builder<Order>, 1: list<string>}|null
+     */
+    private function prepareIndexQuery(Request $request): ?array
+    {
+        $user = $request->user();
+        $query = Order::query()->visibleTo($user);
+        $with = [
+            'buyer:id,name,employee_code',
+            'seller:id,name,employee_code',
+            'seller.printifyShops:id,title,printify_shop_id,is_open',
+            'lineItems:id,order_id,title',
+            'printifyOrder:id,order_id,status,intent_state,has_conflict,last_error,synced_at',
+        ];
+
+        if ($request->query('trashed') === 'only') {
+            if (! $user->hasRole('admin')) {
+                return null;
+            }
+            $query->onlyTrashed();
+            $with[] = 'deletedBy:id,name,employee_code';
+        }
+
+        $this->applyOrderFilters($query, $request);
+
+        return [$query, $with];
+    }
+
     /**
      * Apply list filters except seller_id (seller filter is applied after stats).
      *
@@ -232,9 +306,9 @@ class OrderController extends Controller
      * @param  Builder<Order>  $query
      * @return list<array{seller_id: int|null, orders_count: int, total_ebay_amount: string, seller: array{id: int, name: string, employee_code: string|null}|null}>
      */
-    private function sellerStatsFor(Builder $query): array
+    private function sellerStatsFor(Builder $query, ?OrderIndexTimingTracker $tracker = null): array
     {
-        $counts = (clone $query)
+        $counts = $this->measurePhase($tracker, 'q1_seller_stats_agg', fn () => (clone $query)
             ->reorder()
             ->leftJoin('order_line_items', 'order_line_items.order_id', '=', 'orders.id')
             ->selectRaw(
@@ -244,27 +318,30 @@ class OrderController extends Controller
             )
             ->groupBy('orders.seller_id')
             ->orderByDesc('orders_count')
-            ->get();
+            ->get()
+        );
 
-        $sellers = User::query()
-            ->whereIn('id', $counts->pluck('seller_id')->filter())
-            ->get(['id', 'name', 'employee_code'])
-            ->keyBy('id');
+        return $this->measurePhase($tracker, 'q2_seller_stats_users', function () use ($counts) {
+            $sellers = User::query()
+                ->whereIn('id', $counts->pluck('seller_id')->filter())
+                ->get(['id', 'name', 'employee_code'])
+                ->keyBy('id');
 
-        return $counts->map(function ($row) use ($sellers) {
-            $seller = $row->seller_id !== null ? $sellers->get($row->seller_id) : null;
+            return $counts->map(function ($row) use ($sellers) {
+                $seller = $row->seller_id !== null ? $sellers->get($row->seller_id) : null;
 
-            return [
-                'seller_id' => $row->seller_id !== null ? (int) $row->seller_id : null,
-                'orders_count' => (int) $row->orders_count,
-                'total_ebay_amount' => number_format((float) $row->total_ebay_amount, 2, '.', ''),
-                'seller' => $seller ? [
-                    'id' => $seller->id,
-                    'name' => $seller->name,
-                    'employee_code' => $seller->employee_code,
-                ] : null,
-            ];
-        })->values()->all();
+                return [
+                    'seller_id' => $row->seller_id !== null ? (int) $row->seller_id : null,
+                    'orders_count' => (int) $row->orders_count,
+                    'total_ebay_amount' => number_format((float) $row->total_ebay_amount, 2, '.', ''),
+                    'seller' => $seller ? [
+                        'id' => $seller->id,
+                        'name' => $seller->name,
+                        'employee_code' => $seller->employee_code,
+                    ] : null,
+                ];
+            })->values()->all();
+        });
     }
 
     /**
@@ -273,9 +350,9 @@ class OrderController extends Controller
      *
      * @param  Builder<Order>  $query
      */
-    private function summaryStatsFor(Builder $query): array
+    private function summaryStatsFor(Builder $query, ?OrderIndexTimingTracker $tracker = null): array
     {
-        $totals = (clone $query)
+        $totals = $this->measurePhase($tracker, 'q3_summary_totals', fn () => (clone $query)
             ->reorder()
             ->leftJoin('order_line_items', 'order_line_items.order_id', '=', 'orders.id')
             ->selectRaw(
@@ -285,18 +362,24 @@ class OrderController extends Controller
                 'COALESCE(SUM(order_line_items.total_amount), 0) as total_ebay_amount, '.
                 'COALESCE(SUM(order_line_items.shipping_amount), 0) as total_shipping_amount'
             )
-            ->first();
+            ->first()
+        );
 
-        $ordersToday = (clone $query)->reorder()->whereDate('orders.ebay_created_at', today())->count();
+        $ordersToday = $this->measurePhase(
+            $tracker,
+            'q4_summary_orders_today',
+            fn () => (clone $query)->reorder()->whereDate('orders.ebay_created_at', today())->count(),
+        );
 
-        $printifyStatusCounts = (clone $query)
+        $printifyStatusCounts = $this->measurePhase($tracker, 'q5_summary_printify_status', fn () => (clone $query)
             ->reorder()
             ->join('printify_orders', 'printify_orders.order_id', '=', 'orders.id')
             ->whereNotNull('printify_orders.status')
             ->selectRaw('printify_orders.status, COUNT(DISTINCT orders.id) as count')
             ->groupBy('printify_orders.status')
             ->pluck('count', 'status')
-            ->toArray();
+            ->toArray()
+        );
 
         return [
             'total_orders' => (int) $totals->total_orders,
