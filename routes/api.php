@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\SalesGroupController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\OrderImportController;
+use App\Http\Middleware\OrdersDiagnosticTiming;
 use App\Http\Controllers\Api\PrintifyProductController;
 use App\Http\Controllers\Api\PrintifyShopController;
 use App\Http\Controllers\Api\PrintifyOrderController;
@@ -40,7 +41,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/orders/{id}', [OrderController::class, 'destroy'])
         ->middleware('permission:orders.delete');
     Route::get('/orders/daily-summary', [OrderController::class, 'dailySummary']);
-    Route::apiResource('orders', OrderController::class)->except(['store', 'destroy']);
+    Route::get('/orders', [OrderController::class, 'index'])
+        ->middleware(OrdersDiagnosticTiming::class)
+        ->name('orders.index');
+    Route::apiResource('orders', OrderController::class)->except(['index', 'store', 'destroy']);
 
     // Import eBay - Phase 6
     Route::get('/orders/import/template', [OrderImportController::class, 'template']);

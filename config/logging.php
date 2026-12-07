@@ -1,5 +1,6 @@
 <?php
 
+use Monolog\Formatter\JsonFormatter;
 use Monolog\Handler\NullHandler;
 use Monolog\Handler\StreamHandler;
 use Monolog\Handler\SyslogUdpHandler;
@@ -121,6 +122,17 @@ return [
         'null' => [
             'driver' => 'monolog',
             'handler' => NullHandler::class,
+        ],
+
+        'orders_diagnostic' => [
+            'driver' => 'daily',
+            'name' => 'orders_diagnostic',
+            'path' => env('ORDERS_DIAGNOSTIC_LOG_PATH', storage_path('logs/orders-diagnostic.log')),
+            'level' => 'info',
+            'days' => (int) env('ORDERS_DIAGNOSTIC_LOG_DAYS', 7),
+            'permission' => 0640,
+            'formatter' => JsonFormatter::class,
+            'replace_placeholders' => false,
         ],
 
         'emergency' => [
