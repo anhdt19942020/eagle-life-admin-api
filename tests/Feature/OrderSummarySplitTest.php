@@ -297,7 +297,7 @@ class OrderSummarySplitTest extends TestCase
 
         PrintifyAccount::create([
             'email' => 'sync-test@example.com',
-            'api_token' => 'test-token',
+            'api_key' => 'test-token',
             'is_active' => true,
         ]);
 
