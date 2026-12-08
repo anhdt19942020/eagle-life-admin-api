@@ -12,6 +12,7 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Owns visible-order filtering, merged summary aggregation with MariaDB
@@ -23,6 +24,10 @@ class OrderIndexQueryService
     public const STATEMENT_TIMEOUT_SECONDS = 10;
 
     public const MARIADB_STATEMENT_TIMEOUT_CODE = 1969;
+
+    public const MARIADB_KEY_NOT_FOUND_CODE = 1176;
+
+    public const PRINTIFY_ORDER_STATUS_INDEX = 'printify_orders_order_status_idx';
 
     public const SQLSTATE_QUERY_INTERRUPTED = '70100';
 
@@ -48,6 +53,11 @@ class OrderIndexQueryService
 
         return $driverCode === self::MARIADB_STATEMENT_TIMEOUT_CODE
             || (string) $exception->getCode() === self::SQLSTATE_QUERY_INTERRUPTED;
+    }
+
+    public function isMissingIndexException(QueryException $exception): bool
+    {
+        return (int) ($exception->errorInfo[1] ?? 0) === self::MARIADB_KEY_NOT_FOUND_CODE;
     }
 
     public function buildTimeoutSql(string $sql, int $seconds = self::STATEMENT_TIMEOUT_SECONDS): string
@@ -294,15 +304,20 @@ class OrderIndexQueryService
                 return [];
             }
 
-            $statusQuery = (clone $query)
-                ->reorder()
-                ->join('printify_orders', 'printify_orders.order_id', '=', 'orders.id')
-                ->whereNotNull('printify_orders.order_id')
-                ->whereNotNull('printify_orders.status')
-                ->selectRaw('printify_orders.status, COUNT(DISTINCT orders.id) as count')
-                ->groupBy('printify_orders.status');
+            $useCoveringHint = in_array($query->getConnection()->getDriverName(), ['mysql', 'mariadb'], true);
 
-            return $this->selectWithStatementTimeout($statusQuery)
+            try {
+                $rows = $this->selectWithStatementTimeout($this->buildPrintifyStatusQuery($query, $useCoveringHint));
+            } catch (QueryException $exception) {
+                if (! $useCoveringHint || ! $this->isMissingIndexException($exception)) {
+                    throw $exception;
+                }
+
+                // Zero-downtime fallback if code deploys before migration completes or after rollback.
+                $rows = $this->selectWithStatementTimeout($this->buildPrintifyStatusQuery($query, false));
+            }
+
+            return $rows
                 ->pluck('count', 'status')
                 ->map(static fn (mixed $count): int => (int) $count)
                 ->all();
@@ -420,6 +435,25 @@ class OrderIndexQueryService
         }
 
         return $series;
+    }
+
+    /**
+     * @param  Builder<Order>  $query
+     * @return Builder<Order>
+     */
+    private function buildPrintifyStatusQuery(Builder $query, bool $useCoveringIndexHint): Builder
+    {
+        $joinTable = $useCoveringIndexHint
+            ? DB::raw('printify_orders USE INDEX ('.self::PRINTIFY_ORDER_STATUS_INDEX.')')
+            : 'printify_orders';
+
+        return (clone $query)
+            ->reorder()
+            ->join($joinTable, 'printify_orders.order_id', '=', 'orders.id')
+            ->whereNotNull('printify_orders.order_id')
+            ->whereNotNull('printify_orders.status')
+            ->selectRaw('printify_orders.status, COUNT(DISTINCT orders.id) as count')
+            ->groupBy('printify_orders.status');
     }
 
     /**
