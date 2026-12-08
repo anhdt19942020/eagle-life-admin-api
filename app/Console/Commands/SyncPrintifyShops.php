@@ -2,7 +2,6 @@
 
 namespace App\Console\Commands;
 
-use App\Jobs\EnsurePrintifyAccountDefaultSkusJob;
 use App\Models\PrintifyAccount;
 use App\Services\Printify\PrintifySyncService;
 use Illuminate\Console\Command;
@@ -34,8 +33,7 @@ class SyncPrintifyShops extends Command
             try {
                 $count = $sync->syncShops($account);
                 $synced += $count;
-                EnsurePrintifyAccountDefaultSkusJob::dispatch($account->id);
-                $this->info("Account {$account->id} ({$account->email}): synced {$count} shop(s); default-SKU ensure queued.");
+                $this->info("Account {$account->id} ({$account->email}): synced {$count} shop(s).");
             } catch (Throwable $exception) {
                 $failed++;
                 $this->error("Account {$account->id} ({$account->email}): {$exception->getMessage()}");

@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\EnsurePrintifyAccountDefaultSkusJob;
 use App\Models\Order;
 use App\Models\OrderLineItem;
+use App\Models\PrintifyAccount;
 use App\Models\SalesGroup;
 use App\Models\User;
 use App\Services\Orders\OrderIndexQueryService;
@@ -13,8 +15,10 @@ use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\Sanctum;
@@ -259,5 +263,51 @@ class OrderSummarySplitTest extends TestCase
 
         $orderIndexesAfterUp = array_column(DB::select("PRAGMA index_list('orders')"), 'name');
         $this->assertContains('orders_deleted_seller_idx', $orderIndexesAfterUp);
+    }
+
+    public function test_printify_order_status_index_migration_and_1176_helper(): void
+    {
+        $migration = require database_path('migrations/2026_12_08_000002_add_printify_orders_order_status_index.php');
+
+        $indexes = array_column(DB::select("PRAGMA index_list('printify_orders')"), 'name');
+        $this->assertContains('printify_orders_order_status_idx', $indexes);
+
+        $migration->down();
+        $indexesAfterDown = array_column(DB::select("PRAGMA index_list('printify_orders')"), 'name');
+        $this->assertNotContains('printify_orders_order_status_idx', $indexesAfterDown);
+
+        $migration->up();
+        $indexesAfterUp = array_column(DB::select("PRAGMA index_list('printify_orders')"), 'name');
+        $this->assertContains('printify_orders_order_status_idx', $indexesAfterUp);
+
+        $service = new OrderIndexQueryService();
+        $pdo1176 = new PDOException('Key does not exist', 42000);
+        $pdo1176->errorInfo = ['42000', 1176, "Key 'printify_orders_order_status_idx' doesn't exist"];
+        $this->assertTrue($service->isMissingIndexException(new QueryException('mysql', 'SELECT 1', [], $pdo1176)));
+
+        $pdo1969 = new PDOException('Timeout', 70100);
+        $pdo1969->errorInfo = ['70100', 1969, 'Query execution was interrupted'];
+        $this->assertFalse($service->isMissingIndexException(new QueryException('mysql', 'SELECT 1', [], $pdo1969)));
+    }
+
+    public function test_printify_sync_shops_command_does_not_dispatch_default_sku_job(): void
+    {
+        Bus::fake([EnsurePrintifyAccountDefaultSkusJob::class]);
+        Config::set('services.printify.base_url', 'https://printify.test/v1');
+
+        PrintifyAccount::create([
+            'email' => 'sync-test@example.com',
+            'api_token' => 'test-token',
+            'is_active' => true,
+        ]);
+
+        Http::fake([
+            'printify.test/v1/shops.json' => Http::response([
+                ['id' => 90909, 'title' => 'Test Shop'],
+            ]),
+        ]);
+
+        $this->artisan('printify:sync-shops')->assertSuccessful();
+        Bus::assertNotDispatched(EnsurePrintifyAccountDefaultSkusJob::class);
     }
 }
