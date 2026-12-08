@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\Sanctum;
 use Mockery;
 use PDOException;
@@ -26,15 +27,12 @@ class OrderSummarySplitTest extends TestCase
 {
     use DatabaseTransactions;
 
-    private static bool $sqliteBootstrapped = false;
-
     protected function setUp(): void
     {
         parent::setUp();
 
-        if (DB::getDriverName() === 'sqlite' && ! self::$sqliteBootstrapped) {
+        if (DB::connection()->getDriverName() === 'sqlite' && ! Schema::hasTable('orders')) {
             Artisan::call('migrate');
-            self::$sqliteBootstrapped = true;
         }
     }
 
