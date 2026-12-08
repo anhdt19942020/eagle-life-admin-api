@@ -141,7 +141,7 @@ class OrderSummarySplitTest extends TestCase
 
     public function test_orders_summary_endpoint_matches_default_index_across_roles_and_filters(): void
     {
-        $group = SalesGroup::create(['name' => 'Group A']);
+        $group = SalesGroup::create(['name' => 'Group A', 'platform' => 'ebay']);
         $admin = $this->createUserWithRole('admin');
         $leader = $this->createUserWithRole('group_leader', $group->id);
         $sellerInGroup = $this->createUserWithRole('seller', $group->id);
@@ -219,7 +219,7 @@ class OrderSummarySplitTest extends TestCase
 
         $res = $this->getJson('/api/orders/summary')->assertStatus(504);
         $res->assertJson([
-            'success' => false,
+            'status' => 'error',
             'message' => OrderIndexQueryService::STATEMENT_TIMEOUT_MESSAGE,
         ]);
         $this->assertStringNotContainsString('secret_sql', $res->getContent());
