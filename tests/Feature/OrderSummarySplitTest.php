@@ -242,4 +242,22 @@ class OrderSummarySplitTest extends TestCase
         $this->assertFalse($service->shouldIncludeSummary(Request::create('/api/orders', 'GET', ['with_summary' => '0'])));
         $this->assertFalse($service->shouldIncludeSummary(Request::create('/api/orders', 'GET', ['with_summary' => 'false'])));
     }
+
+    public function test_summary_covering_indexes_migration_up_and_down_are_reversible(): void
+    {
+        $migration = require database_path('migrations/2026_12_08_000001_add_orders_summary_covering_indexes.php');
+
+        $orderIndexes = array_column(DB::select("PRAGMA index_list('orders')"), 'name');
+        $this->assertContains('orders_deleted_seller_idx', $orderIndexes);
+
+        $migration->down();
+
+        $orderIndexesAfterDown = array_column(DB::select("PRAGMA index_list('orders')"), 'name');
+        $this->assertNotContains('orders_deleted_seller_idx', $orderIndexesAfterDown);
+
+        $migration->up();
+
+        $orderIndexesAfterUp = array_column(DB::select("PRAGMA index_list('orders')"), 'name');
+        $this->assertContains('orders_deleted_seller_idx', $orderIndexesAfterUp);
+    }
 }
