@@ -37,8 +37,6 @@ class SyncPrintifyShopsJob implements ShouldQueue
 
         $count = $sync->syncShops($account);
 
-        EnsurePrintifyAccountDefaultSkusJob::dispatch($account->id);
-
         Log::info('printify_shops.sync_job_done', [
             'account_id' => $account->id,
             'synced' => $count,

@@ -29,7 +29,10 @@ class OrdersDiagnosticTiming
         }
 
         // Always overwrite any client-supplied X-Request-Id with a fresh server UUIDv4.
-        $tracker = new OrderIndexTimingTracker((string) Str::uuid(), hrtime(true));
+        $route = $request->routeIs('orders.summary')
+            ? OrderIndexTimingTracker::ROUTE_SUMMARY
+            : OrderIndexTimingTracker::ROUTE;
+        $tracker = new OrderIndexTimingTracker((string) Str::uuid(), hrtime(true), $route);
         $request->attributes->set(OrderIndexTimingTracker::REQUEST_ATTRIBUTE, $tracker);
 
         try {

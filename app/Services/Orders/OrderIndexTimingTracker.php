@@ -12,6 +12,10 @@ class OrderIndexTimingTracker
 
     public const ROUTE = '/api/orders';
 
+    public const ROUTE_SUMMARY = '/api/orders/summary';
+
+    public const ALLOWED_ROUTES = [self::ROUTE, self::ROUTE_SUMMARY];
+
     public const ALLOWED_ROLE_BUCKETS = ['admin', 'group_leader', 'seller', 'other'];
 
     public const PHASE_KEYS = [
@@ -48,10 +52,14 @@ class OrderIndexTimingTracker
 
     private ?int $resultCount = null;
 
+    private readonly string $route;
+
     public function __construct(
         private readonly string $requestId,
         private readonly int $middlewareStartNs,
+        string $route = self::ROUTE,
     ) {
+        $this->route = in_array($route, self::ALLOWED_ROUTES, true) ? $route : self::ROUTE;
         $this->phasesNs = array_fill_keys(self::PHASE_KEYS, 0);
     }
 
@@ -122,7 +130,7 @@ class OrderIndexTimingTracker
 
         $payload = [
             'request_id' => $this->requestId,
-            'route' => self::ROUTE,
+            'route' => $this->route,
             'status' => $status,
             'middleware_to_response_ms' => $this->elapsedMiddlewareMs($endNs),
         ];

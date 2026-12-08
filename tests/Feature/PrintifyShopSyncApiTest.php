@@ -105,10 +105,7 @@ class PrintifyShopSyncApiTest extends TestCase
             'is_active' => true,
         ]);
 
-        Bus::assertDispatched(
-            EnsurePrintifyAccountDefaultSkusJob::class,
-            fn (EnsurePrintifyAccountDefaultSkusJob $job) => $job->accountId === $account->id
-        );
+        Bus::assertNotDispatched(EnsurePrintifyAccountDefaultSkusJob::class);
     }
 
     public function test_sync_job_aborts_when_remote_shop_belongs_to_another_account(): void

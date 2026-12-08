@@ -41,6 +41,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/orders/{id}', [OrderController::class, 'destroy'])
         ->middleware('permission:orders.delete');
     Route::get('/orders/daily-summary', [OrderController::class, 'dailySummary']);
+    Route::get('/orders/summary', [OrderController::class, 'summary'])
+        ->middleware(OrdersDiagnosticTiming::class)
+        ->name('orders.summary');
     Route::get('/orders', [OrderController::class, 'index'])
         ->middleware(OrdersDiagnosticTiming::class)
         ->name('orders.index');
