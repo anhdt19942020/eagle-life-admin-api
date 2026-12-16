@@ -545,6 +545,80 @@ class OrderIndexOptimizationTest extends TestCase
         $this->assertSame([$olderSaleImportedLast->id, $importedLater->id, $importedFirst->id], $ids);
     }
 
+    public function test_queue_tabs_split_orders_by_printify_progress_and_report_counts(): void
+    {
+        $admin = $this->createUserWithRole('admin');
+        $shop = $this->createShop();
+
+        $neverPushed = $this->createOrderWithDetails($admin->id, 'Q-TODO', '2026-12-15 10:00:00', null, $shop->id, null);
+        $pushFailed = $this->createOrderWithDetails($admin->id, 'Q-FAILED', '2026-12-14 10:00:00', null, $shop->id, null);
+        $pushConflict = $this->createOrderWithDetails($admin->id, 'Q-CONFLICT', '2026-12-13 10:00:00', null, $shop->id, null);
+        $pushQueued = $this->createOrderWithDetails($admin->id, 'Q-RUNNING', '2026-12-12 10:00:00', null, $shop->id, null);
+        $this->createOrderWithDetails($admin->id, 'Q-DONE', '2026-12-11 10:00:00', null, $shop->id, 'pending');
+
+        foreach ([[$pushFailed, 'failed'], [$pushConflict, 'conflict'], [$pushQueued, 'queued']] as [$order, $state]) {
+            PrintifyOrder::create([
+                'order_id' => $order->id,
+                'printify_shop_id' => $shop->id,
+                'ebay_order_number' => $order->ebay_order_number,
+                'intent_state' => $state,
+                'last_error' => $state === 'failed' ? 'Variant missing' : null,
+            ]);
+        }
+
+        Sanctum::actingAs($admin);
+
+        $idsFor = fn (string $queue) => array_column(
+            $this->getJson('/api/orders?with_summary=0&queue='.$queue)->assertOk()->json('data.data'),
+            'id',
+        );
+
+        $this->assertSame([$neverPushed->id], $idsFor('todo'));
+        $this->assertSame([$pushConflict->id, $pushFailed->id], $idsFor('failed'));
+        $this->assertSame([$pushQueued->id], $idsFor('running'));
+        $this->assertCount(5, $idsFor('unknown-queue'));
+
+        $this->getJson('/api/orders/queue-counts')
+            ->assertOk()
+            ->assertJsonPath('data', ['all' => 5, 'todo' => 1, 'failed' => 2, 'running' => 1]);
+
+        $this->getJson('/api/orders/queue-counts?from_date=2026-12-14&to_date=2026-12-15')
+            ->assertOk()
+            ->assertJsonPath('data', ['all' => 2, 'todo' => 1, 'failed' => 1, 'running' => 0]);
+    }
+
+    public function test_import_batch_filter_lists_only_orders_from_that_upload(): void
+    {
+        $admin = $this->createUserWithRole('admin');
+        $inUpload = $this->createOrderWithDetails($admin->id, 'B-IN', '2026-12-14 10:00:00', null, null, null);
+        $this->createOrderWithDetails($admin->id, 'B-OUT', '2026-12-15 10:00:00', null, null, null);
+
+        $batchId = DB::table('order_import_batches')->insertGetId([
+            'created_by' => $admin->id,
+            'source_filename' => 'upload.csv',
+            'status' => 'completed',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('order_import_batch_items')->insert([
+            'order_import_batch_id' => $batchId,
+            'order_id' => $inUpload->id,
+            'ebay_order_number' => 'B-IN',
+            'outcome' => 'updated',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        $ids = array_column(
+            $this->getJson('/api/orders?with_summary=0&import_batch_id='.$batchId)->assertOk()->json('data.data'),
+            'id',
+        );
+
+        $this->assertSame([$inUpload->id], $ids);
+    }
+
     private function createOrderWithDetails(
         ?int $sellerId,
         string $ebayNumber,
