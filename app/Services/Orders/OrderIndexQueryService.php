@@ -368,9 +368,7 @@ class OrderIndexQueryService
         } else {
             $pageIds = (clone $query)
                 ->reorder()
-                // CSV imports store a date-only sale date with the import time attached, so the
-                // time part does not order sales within a day; the later import (higher id) wins.
-                ->orderByRaw('DATE(orders.ebay_created_at) DESC')
+                // Newest record first, whatever its sale date: the list is mostly used to check fresh CSV imports.
                 ->orderByDesc('orders.id')
                 ->offset($offset)
                 ->limit($perPage)
