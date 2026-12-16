@@ -31,6 +31,15 @@ class OrderIndexQueryService
 
     public const SQLSTATE_QUERY_INTERRUPTED = '70100';
 
+    /** Printify intent states that mean an order is already on its way to Printify. */
+    public const PRINTIFY_IN_FLIGHT_STATES = ['queued', 'processing'];
+
+    /** Printify intent states that mean the last push attempt needs a person. */
+    public const PRINTIFY_NEEDS_ATTENTION_STATES = ['failed', 'conflict'];
+
+    /** List tabs: todo = never pushed, failed = push needs attention, running = push in flight. */
+    public const QUEUES = ['todo', 'failed', 'running'];
+
     public const STATEMENT_TIMEOUT_MESSAGE = 'Thống kê đơn hàng mất quá nhiều thời gian xử lý. Vui lòng thử thu hẹp bộ lọc.';
 
     public function shouldIncludeSummary(Request $request): bool
@@ -92,6 +101,7 @@ class OrderIndexQueryService
         }
 
         $this->applyOrderFilters($query, $request);
+        $this->applyQueueFilter($query, $request->query('queue'));
 
         return [$query, $with, $isTrashedOnly];
     }
@@ -132,6 +142,61 @@ class OrderIndexQueryService
         if ($request->has('no_printify') && $request->no_printify) {
             $query->whereNull('orders.printify_order_id');
         }
+
+        if ($request->filled('import_batch_id')) {
+            $query->whereIn('orders.id', fn ($items) => $items
+                ->select('order_id')
+                ->from('order_import_batch_items')
+                ->where('order_import_batch_id', (int) $request->input('import_batch_id')));
+        }
+    }
+
+    /**
+     * Narrows the list to one Printify work queue; an unknown or empty queue leaves the query untouched.
+     *
+     * @param  Builder<Order>  $query
+     */
+    public function applyQueueFilter(Builder $query, mixed $queue): void
+    {
+        if (! in_array($queue, self::QUEUES, true)) {
+            return;
+        }
+
+        $query->whereNull('orders.printify_order_id');
+
+        if ($queue === 'todo') {
+            $query->whereDoesntHave('printifyOrder', fn (Builder $attempt) => $attempt
+                ->whereIn('intent_state', [...self::PRINTIFY_IN_FLIGHT_STATES, ...self::PRINTIFY_NEEDS_ATTENTION_STATES]));
+
+            return;
+        }
+
+        $states = $queue === 'failed' ? self::PRINTIFY_NEEDS_ATTENTION_STATES : self::PRINTIFY_IN_FLIGHT_STATES;
+        $query->whereHas('printifyOrder', fn (Builder $attempt) => $attempt->whereIn('intent_state', $states));
+    }
+
+    /**
+     * Order count per list tab under the current filters (seller, search, dates, import batch).
+     *
+     * @return array{todo: int, failed: int, running: int, all: int}
+     */
+    public function queueCounts(Request $request): array
+    {
+        $base = Order::query()->visibleTo($request->user());
+        $this->applyOrderFilters($base, $request);
+
+        if ($request->filled('seller_id')) {
+            $base->where('orders.seller_id', $request->input('seller_id'));
+        }
+
+        $counts = ['all' => (clone $base)->count()];
+        foreach (self::QUEUES as $queue) {
+            $scoped = clone $base;
+            $this->applyQueueFilter($scoped, $queue);
+            $counts[$queue] = $scoped->count();
+        }
+
+        return $counts;
     }
 
     /**

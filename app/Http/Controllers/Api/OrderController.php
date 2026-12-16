@@ -209,6 +209,15 @@ class OrderController extends Controller
         return $this->success($series, 'Lấy thống kê đơn hàng theo ngày thành công');
     }
 
+    /**
+     * GET /orders/queue-counts — order count for each Printify work tab (todo, failed, running, all),
+     * under the same visibility and filters as GET /orders except the queue itself.
+     */
+    public function queueCounts(Request $request)
+    {
+        return $this->success($this->ordersQuery->queueCounts($request), 'Lấy số đơn theo hàng đợi thành công');
+    }
+
     public function show(Request $request, $id)
     {
         $order = Order::query()
