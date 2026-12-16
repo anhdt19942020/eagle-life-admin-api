@@ -61,7 +61,7 @@ class OrderIndexOptimizationTest extends TestCase
         $shop = $this->createShop();
         $admin->printifyShops()->attach($shop->id, ['is_default' => true]);
 
-        // Deliberately insert out-of-order timestamps + tie timestamps to prove deterministic (sale date DESC, id DESC).
+        // Deliberately insert out-of-order timestamps + tie timestamps to prove the list ignores them and orders by id DESC.
         $oldest = $this->createOrderWithDetails($admin->id, 'ORD-1', '2026-08-01 10:00:00', $buyer->id, $shop->id, 'created', [
             ['Row' => 1, 'Item Title' => 'Oldest'],
         ]);
@@ -530,11 +530,10 @@ class OrderIndexOptimizationTest extends TestCase
     /**
      * @param  list<array<string, mixed>>|null  $exportRows
      */
-    public function test_orders_sort_by_sale_date_then_latest_import_first(): void
+    public function test_orders_list_puts_latest_created_order_first_regardless_of_sale_date(): void
     {
         $admin = $this->createUserWithRole('admin');
 
-        // CSV imports carry a date-only sale date, so the time part is just when the row was written.
         $importedFirst = $this->createOrderWithDetails($admin->id, 'SAME-DAY-A', '2026-12-15 16:11:21', null, null, null);
         $importedLater = $this->createOrderWithDetails($admin->id, 'SAME-DAY-B', '2026-12-15 01:42:26', null, null, null);
         $olderSaleImportedLast = $this->createOrderWithDetails($admin->id, 'PREV-DAY', '2026-12-14 23:59:59', null, null, null);
@@ -543,7 +542,7 @@ class OrderIndexOptimizationTest extends TestCase
 
         $ids = array_column($this->getJson('/api/orders?per_page=25')->assertOk()->json('data.data'), 'id');
 
-        $this->assertSame([$importedLater->id, $importedFirst->id, $olderSaleImportedLast->id], $ids);
+        $this->assertSame([$olderSaleImportedLast->id, $importedLater->id, $importedFirst->id], $ids);
     }
 
     private function createOrderWithDetails(
