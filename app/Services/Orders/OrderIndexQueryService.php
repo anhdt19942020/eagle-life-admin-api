@@ -368,7 +368,9 @@ class OrderIndexQueryService
         } else {
             $pageIds = (clone $query)
                 ->reorder()
-                ->orderByDesc('orders.ebay_created_at')
+                // CSV imports store a date-only sale date with the import time attached, so the
+                // time part does not order sales within a day; the later import (higher id) wins.
+                ->orderByRaw('DATE(orders.ebay_created_at) DESC')
                 ->orderByDesc('orders.id')
                 ->offset($offset)
                 ->limit($perPage)
